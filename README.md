@@ -1,0 +1,259 @@
+# FCM Header Fix
+
+A Home Assistant custom component that keeps the **Ring doorbell push listener**
+from dying permanently.
+
+It patches one parsing bug in [`firebase-messaging`][fm], the library
+`ring-doorbell` uses to receive Firebase Cloud Messaging pushes. The same bug
+affects anything else built on that library (Fermax Blue, Elektronny Gorod).
+
+## Read this first: this is a workaround, not a fix
+
+This component monkey-patches a **private method** of a third-party library at
+runtime. That is a deliberate trade-off, not good practice — the real fix
+belongs upstream, and two pull requests for it already exist:
+
+- [sdb9696/firebase-messaging#43][pr43] — select header parameters by name
+  (the same approach this component takes)
+- [sdb9696/firebase-messaging#37][pr37] — harden encrypted payload decoding
+
+**Remove this component when both of those land and Home Assistant ships the
+release containing them.** Until then, `firebase-messaging` has had no release
+since 0.4.5 (2025-05-10), so there is nothing to wait for passively.
+
+## Do you have this bug?
+
+The symptom is a doorbell that silently stops firing. Specifically:
+
+- Ring push events (`event.*_ding`) stop arriving, while everything else about
+  the Ring integration — cameras, battery, history — keeps working, because
+  those are polled.
+- Reloading the Ring config entry does **not** help. Neither does restarting
+  Home Assistant: the listener dies again within seconds.
+- Only a **reconfigure or reauth** of the Ring integration brings it back, and
+  then only for days or weeks.
+- Your log contains this, once, at the moment it broke:
+
+  ```text
+  ERROR (Thread-N) [firebase_messaging.fcmpushclient] Unknown error: Incorrect padding, shutting down FcmPushClient
+  ```
+
+If that matches, this component fixes it. If your Ring integration is failing
+in some other way, it will not.
+
+## Install
+
+### 1. Add the repository to HACS
+
+HACS → **⋮** → **Custom repositories** → add
+`https://github.com/slettmayer/ha-fcm-header-fix`, category **Integration**.
+Then install **FCM Header Fix**.
+
+Or copy `custom_components/fcm_header_fix/` into your `config/custom_components/`
+by hand.
+
+### 2. Enable it in `configuration.yaml`
+
+> [!IMPORTANT]
+> HACS only copies the files. Without this line the component is never loaded
+> and **nothing will look wrong** — the doorbell just keeps breaking.
+
+```yaml
+fcm_header_fix:
+```
+
+There are no options. This is intentionally a plain YAML component rather than
+a config-flow integration, because YAML components are set up *before* config
+entries — which is what guarantees the patch is in place before the Ring
+integration logs in and Google replays the queued message that kills it.
+
+### 3. Restart Home Assistant
+
+> [!IMPORTANT]
+> A **full restart** is required. "Reload all YAML configuration" does not load
+> a new integration, and it will not apply the patch.
+
+## Verify it worked
+
+The component logs one line at INFO on every startup. Raise its log level so
+you can see it:
+
+```yaml
+logger:
+  default: warning
+  logs:
+    custom_components.fcm_header_fix: info
+```
+
+After a restart you should find:
+
+```text
+INFO [custom_components.fcm_header_fix] firebase-messaging 0.4.5: patched web push header parsing (multi-parameter Crypto-Key + base64 padding)
+```
+
+If instead you see an `ERROR` from `custom_components.fcm_header_fix`, the
+patch did **not** apply and you are unprotected — see
+[Compatibility](#compatibility) below.
+
+Note that this line only proves the patch is *installed*. It is exercised the
+next time an encrypted push actually arrives, so the real confirmation is a
+doorbell press that still works a few weeks later.
+
+## Optional: get told when it fails anyway
+
+Because every failure mode here is silent, an alert is worth more than the
+patch. This automation covers both remaining cases.
+
+> [!WARNING]
+> `system_log_event` is **not fired by default**. Without the `system_log`
+> block below, the automation loads, sits there enabled, and never triggers.
+> That key also needs a full restart.
+
+```yaml
+system_log:
+  fire_event: true
+
+automation:
+  - alias: Ring Push Listener Failure
+    mode: single
+    triggers:
+      # The listener terminated itself, or the patch could not be applied.
+      - trigger: event
+        event_type: system_log_event
+        event_data:
+          level: ERROR
+          name: firebase_messaging.fcmpushclient
+      - trigger: event
+        event_type: system_log_event
+        event_data:
+          level: ERROR
+          name: custom_components.fcm_header_fix
+    actions:
+      - action: persistent_notification.create
+        data:
+          title: Doorbell push is down
+          message: >-
+            The Ring push listener needs attention. Reconfigure or reauth the
+            Ring integration to mint fresh FCM credentials -- a reload will not
+            recover it.
+```
+
+If you also want to know about a single push that was skipped but *did not*
+kill the listener (recoverable, no action needed), trigger a second automation
+on `name: custom_components.fcm_header_fix.patch`. Keep it separate: matching
+on `name` is exact, and a recoverable skip should not consume the throttle
+window of the alert that means "your doorbell is dead".
+
+Consider excluding these events from your database — they carry a full
+traceback and a per-occurrence timestamp, so nothing deduplicates them:
+
+```yaml
+recorder:
+  exclude:
+    event_types:
+      - system_log_event
+```
+
+## What actually goes wrong
+
+`Crypto-Key` and `Encryption` are `;`-separated **parameter lists** whose order
+is not fixed ([RFC 8188 §2.1][rfc8188], [RFC 8291 §4][rfc8291]).
+`firebase-messaging` 0.4.5 strips the prefix off by **position**:
+
+```python
+crypto_key = self._app_data_by_key(msg, "crypto-key")[3:]   # strip "dh="
+salt = self._app_data_by_key(msg, "encryption")[5:]         # strip "salt="
+```
+
+Ring signs its pushes with VAPID, so `dh` arrives next to `p256ecdsa`:
+
+```text
+Crypto-Key: dh=BEm...; p256ecdsa=BKx...
+```
+
+The `[3:]` slice therefore leaves `; p256ecdsa=BKx...` attached to the key, and
+base64-decoding it raises `binascii.Error: Incorrect padding`.
+
+That is the cheap part. The expensive part is what the exception does:
+
+1. It escapes `_handle_data_message`.
+2. It reaches the catch-all in `_listen`, which shuts the client down **for
+   good** — no reconnect, no retry.
+3. The crash happens *before* the selective ACK, so as far as Google is
+   concerned the message was never delivered.
+4. On the next login, the same message is redelivered from the RMQ2 queue.
+5. It crashes the listener again, within seconds.
+
+Step 4 is why reloading cannot help: the poison is in the server-side queue,
+not in Home Assistant. Only replacing the FCM registration — a **reconfigure or
+reauth** of the Ring integration — clears it. Prefer **reauth**: reconfigure
+adds another entry to your
+[Authorized Client Devices](https://account.ring.com/account/control-center/authorized-devices)
+every time.
+
+### What this component does
+
+Two wrappers on `FcmPushClient`:
+
+1. **`_app_data_by_key`** — looks the wanted parameter up by name and hands
+   back a single-parameter header, so the library's own positional slice lands
+   on the right value. Missing base64url padding is restored. This normalises
+   the *input* to the decrypt path rather than reimplementing it, which keeps
+   the patch small and version-tolerant.
+2. **`_handle_data_message`** — catches anything that still escapes, logs it at
+   ERROR, and returns normally.
+
+Wrapper 2 is the part to understand before you install this. Returning normally
+means the caller **acknowledges** the message, so the server stops redelivering
+it. If that message was a real doorbell ring, **it is lost**. The alternative is
+the current behaviour: a listener that stays dead for weeks. One dropped ring
+beats a month of them.
+
+## Testing
+
+`scripts/test_fcm_header_fix.py` is a standalone red/green check that builds
+real ECE-encrypted payloads with real ECDH keys — no mocks, no Home Assistant
+install. Phase A asserts the unpatched library reproduces the crash; Phase B
+asserts the patch fixes it, in both header orders, padded and unpadded.
+
+```bash
+python3 -m venv /tmp/fcm-venv
+/tmp/fcm-venv/bin/pip install "firebase-messaging==0.4.5" http-ece cryptography protobuf
+/tmp/fcm-venv/bin/python scripts/test_fcm_header_fix.py
+```
+
+Re-run it after any `ring-doorbell` or `firebase-messaging` bump, pinning the
+version Home Assistant now ships. There is deliberately no CI here.
+
+## Compatibility
+
+Verified against **`firebase-messaging` 0.4.5** on Home Assistant 2026.8.
+
+The patch still applies on other versions and logs a WARNING telling you to
+re-check it. It fails closed only if the private methods it wraps no longer
+exist, in which case it logs an ERROR and leaves Home Assistant running
+unpatched. It never blocks startup.
+
+Both wrappers are no-ops on already-correct input, so if the upstream fix lands
+while this is still installed, nothing breaks — you just no longer need it.
+
+## Credits
+
+The root cause was found and reported independently by several people. Credit
+where it is due:
+
+- [@gentslava][pr43] for PR #43, which fixes this the same way
+- [@MultivitaminJuice][pr37] for PR #37
+- [@flipAt46][issue44] for issue #44, which documents the wire format that made
+  the padding behaviour clear
+
+[fm]: https://github.com/sdb9696/firebase-messaging
+[pr37]: https://github.com/sdb9696/firebase-messaging/pull/37
+[pr43]: https://github.com/sdb9696/firebase-messaging/pull/43
+[issue44]: https://github.com/sdb9696/firebase-messaging/issues/44
+[rfc8188]: https://www.rfc-editor.org/rfc/rfc8188#section-2.1
+[rfc8291]: https://www.rfc-editor.org/rfc/rfc8291#section-4
+
+## License
+
+MIT — see [LICENSE](LICENSE).
