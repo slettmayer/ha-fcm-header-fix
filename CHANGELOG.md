@@ -6,7 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.0.0] - 2026-08-27
 
-Initial release. Running in production since 2026-08-26.
+Initial release. Deployed 2026-08-26 and verified end to end on live traffic
+(a real doorbell push decrypted through the patched path). The failure it
+prevents recurs on a one-to-two week cycle, so surviving that window is still
+ahead of us.
 
 ### Added
 
