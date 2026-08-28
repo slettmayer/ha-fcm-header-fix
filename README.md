@@ -102,7 +102,31 @@ doorbell press that still works a few weeks later.
 ## Optional: get told when it fails anyway
 
 Because every failure mode here is silent, an alert is worth more than the
-patch. This automation covers both remaining cases.
+patch. But **do not alert on the logger name alone.**
+
+`firebase_messaging.fcmpushclient` emits **ten** distinct ERROR messages and
+only **four** mean the listener is actually gone. The rest are retried or
+self-healed — most commonly `Unexpected exception during read`, which
+increments a connection counter, calls `_reset()` to reconnect, and is cleared
+by the next successfully handled message (even a heartbeat ack). Alerting on
+the logger sends you to reconfigure Ring for a hiccup that fixed itself, and a
+reconfigure adds an entry to your Authorized Client Devices every time.
+
+The four terminal messages in 0.4.5:
+
+| `fcmpushclient.py` | Message | What it means |
+| --- | --- | --- |
+| `:726` | `Unknown error: ..., shutting down FcmPushClient` | The queue holds a message that cannot be decrypted. Survives every reload **and** restart — this is the one that needs reauth |
+| `:578` | `Shutting down push receiver due to N sequential errors of type ...` | Terminated after 3 sequential errors. Restart first |
+| `:240` | `Unable to connect to MCS endpoint after N tries, shutting down` | Reconnect retries exhausted. Restart first |
+| `:761` | `Unexpected error running FcmPushClient` | Never started. Note this one does **not** say "shutting down" |
+
+Three of the four contain `shutting down` and no survivable message does
+(`:670` says "aborting"), so that substring plus an explicit clause for `:761`
+is a reliable discriminator.
+
+Dropping the transient errors costs you nothing: the library counts three
+sequential ones and emits `:578` itself, so the **escalation** alerts.
 
 > [!WARNING]
 > `system_log_event` is **not fired by default**. Without the `system_log`
@@ -117,25 +141,55 @@ automation:
   - alias: Ring Push Listener Failure
     mode: single
     triggers:
-      # The listener terminated itself, or the patch could not be applied.
       - trigger: event
         event_type: system_log_event
         event_data:
           level: ERROR
           name: firebase_messaging.fcmpushclient
+        id: library_error
       - trigger: event
         event_type: system_log_event
         event_data:
           level: ERROR
           name: custom_components.fcm_header_fix
+        id: patch_failed
+    variables:
+      # system_log_event sends `message` as a list of strings.
+      detail: >-
+        {% set message = trigger.event.data.message | default([], true) %}{{
+        message if message is string else message | join(' ') }}
+      terminal: >-
+        {{ 'shutting down' in (detail | lower) or 'unexpected error running
+        fcmpushclient' in (detail | lower) }}
+      poisoned: "{{ 'shutting down fcmpushclient' in (detail | lower) }}"
+    conditions:
+      # Classify here, NOT in the actions: a `stop:` in the actions would still
+      # stamp last_triggered, so a transient would consume any throttle window
+      # you add and mute a real failure.
+      - condition: or
+        conditions:
+          - condition: trigger
+            id: patch_failed
+          - condition: template
+            value_template: "{{ terminal }}"
     actions:
       - action: persistent_notification.create
         data:
-          title: Doorbell push is down
+          title: >-
+            {% if trigger.id == 'patch_failed' %}Doorbell push patch failed{%
+            elif poisoned %}Doorbell push listener died{% else %}Doorbell push
+            listener stopped{% endif %}
           message: >-
-            The Ring push listener needs attention. Reconfigure or reauth the
-            Ring integration to mint fresh FCM credentials -- a reload will not
-            recover it.
+            {{ detail | truncate(300) }} -- {% if trigger.id == 'patch_failed'
+            %}the patch did not apply, so the listener is unprotected and will
+            die on the next VAPID-signed push. Reconfiguring Ring will NOT
+            help; fix the install and restart.{% elif poisoned %}the FCM queue
+            holds a message that cannot be decrypted, so the doorbell stays
+            dead through any number of reloads and restarts. Reauth
+            (preferred -- it adds no authorized device) or reconfigure the Ring
+            integration.{% else %}the listener terminated on connection errors,
+            with no poisoned message involved. Restart Home Assistant first;
+            only reconfigure Ring if it comes back.{% endif %}
 ```
 
 If you also want to know about a single push that was skipped but *did not*
@@ -143,6 +197,25 @@ kill the listener (recoverable, no action needed), trigger a second automation
 on `name: custom_components.fcm_header_fix.patch`. Keep it separate: matching
 on `name` is exact, and a recoverable skip should not consume the throttle
 window of the alert that means "your doorbell is dead".
+
+**Testing it.** `system_log.write` goes through the same handler, so it
+exercises the whole chain. Fire the transient case first and confirm it stays
+quiet:
+
+```yaml
+action: system_log.write
+data:
+  logger: firebase_messaging.fcmpushclient
+  level: error
+  message: "test: Unexpected exception during read"
+```
+
+Expect a **new trace that stops at the classifier condition** and an
+**unchanged `last_triggered`**. The trace is the trap: a matching event starts
+a run and records a trace even when a condition blocks it, so "a trace
+appeared" does not mean the alert fired. `last_triggered` only moves once the
+action block is reached, which is what makes it the signal to check. Then swap
+the message for `shutting down FcmPushClient` and confirm it does fire.
 
 Consider excluding these events from your database — they carry a full
 traceback and a per-occurrence timestamp, so nothing deduplicates them:

@@ -7,9 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [1.0.0] - 2026-08-27
 
 Initial release. Deployed 2026-08-26 and verified end to end on live traffic
-(a real doorbell push decrypted through the patched path). The failure it
-prevents recurs on a one-to-two week cycle, so surviving that window is still
-ahead of us.
+(a real doorbell push decrypted through the patched path).
+
+**Correction (2026-08-28):** this entry first said the failure recurs on a
+one-to-two week cycle. That was the interval at which the doorbell was noticed
+to be dead and the Ring integration reconfigured -- not the crash rate. The
+Home Assistant log for this install holds **38** `Incorrect padding` crashes
+between 2026-08-03 and 2026-08-24, up to seven in a single day. Zero since the
+patch loaded.
 
 ### Added
 
