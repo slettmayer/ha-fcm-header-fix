@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- README: Ring users on Home Assistant 2026.12.3 or later no longer need this
+  component. `ring-doorbell` 0.11 fixes the header parsing and isolates
+  undecryptable pushes itself; verified with `scripts/test_fcm_header_fix.py`
+  against `ring-doorbell` 0.11.1 without this patch, and on a live install.
+  Other integrations on `firebase-messaging` 0.4.5 may still benefit (untested).
+
 ## [1.0.0] - 2026-08-27
 
 Initial release. Deployed 2026-08-26 and verified end to end on live traffic
@@ -31,4 +41,5 @@ patch loaded.
 - `scripts/test_fcm_header_fix.py`, a standalone red/green check against real
   ECE crypto (no mocks).
 
+[Unreleased]: https://github.com/slettmayer/ha-fcm-header-fix/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/slettmayer/ha-fcm-header-fix/releases/tag/v1.0.0
