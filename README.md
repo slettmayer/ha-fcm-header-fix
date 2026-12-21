@@ -4,14 +4,17 @@
 > **Ring users: you no longer need this on Home Assistant 2026.12.3 or later.**
 > That release ships `ring-doorbell` 0.11, whose own `RingFcmPushClient` parses
 > the Web Push headers by name and skips (and acknowledges) any push it cannot
-> handle, and whose listener restarts a stopped push client by itself. Remove
-> this component and its `fcm_header_fix:` line from `configuration.yaml`, then
-> restart. Running it alongside `ring-doorbell` 0.11 is harmless (tested), just
+> handle, and whose listener restarts a stopped push client by itself. If Ring
+> is your only integration built on `firebase-messaging`, remove this component
+> and its `fcm_header_fix:` line from `configuration.yaml`, then restart.
+> Running it alongside `ring-doorbell` 0.11 is harmless (tested), just
 > redundant.
 >
-> `firebase-messaging` itself is still unfixed at 0.4.5, so other integrations
-> built on it (Fermax Blue, Elektronny Gorod) may still benefit. That use has
-> not been tested, and this repository is no longer actively maintained.
+> `firebase-messaging` itself is still unfixed at 0.4.5, and this component
+> patches it for every integration that uses it. If you also run another one
+> (Fermax Blue, Elektronny Gorod), keep it: removing it takes the fix away from
+> those too. That use has not been tested, and this repository is no longer
+> actively maintained.
 
 A Home Assistant custom component that keeps the **Ring doorbell push listener**
 from dying permanently.
